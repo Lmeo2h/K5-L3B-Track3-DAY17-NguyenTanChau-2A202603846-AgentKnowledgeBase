@@ -1,6 +1,6 @@
 # Báo cáo Lab Day 17 — Agent Knowledge Base
 
-**Họ tên:** Nguyễn Tấn Châu · **MSSV:** 2A202603846 
+**Họ tên:** Nguyễn Tấn Châu · **MSSV:** 2A202603846 ·
 **Provider / model:** `LLM_PROVIDER=openai` (Google Gemini OpenAI-compatible endpoint), `MODEL_STRONG=gemini-4-hydrogen`, `MODEL_FAST=gemini-3.8-flash`, `EMBED_MODEL=gemini-embedding-001` · **Giá cấu hình (USD/1M in/out):** strong `1.5 / 7.5`, fast `0.75 / 3.75`.
 
 ---
