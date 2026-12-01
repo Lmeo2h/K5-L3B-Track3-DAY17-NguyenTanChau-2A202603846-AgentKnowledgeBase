@@ -169,13 +169,23 @@ def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str
 
 
 def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
-    from openai import OpenAI
+    from openai import BadRequestError, OpenAI
 
     client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
-    resp = client.chat.completions.create(
-        # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+    # Thinking models (e.g. Gemini 3.8+/4, OpenAI o-series) count reasoning tokens against
+    # max_completion_tokens, so apply a safe floor just like _anthropic/_bedrock.
+    cap = max(max_tokens, max(THINKING_FLOOR, 4096))
+    kwargs = {"model": model, "max_completion_tokens": cap,
+              "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+    if "gemini" in model.lower():
+        kwargs["reasoning_effort"] = "low"
+    try:
+        resp = client.chat.completions.create(**kwargs)
+    except BadRequestError:
+        if "reasoning_effort" not in kwargs:
+            raise
+        kwargs.pop("reasoning_effort", None)
+        resp = client.chat.completions.create(**kwargs)
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
 
@@ -235,7 +245,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     cache = _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()
-    if use_cache and provider != "stub" and key in cache:
+    if use_cache and provider != "stub" and key in cache and cache[key].get("text"):
         row = cache[key]
         u.calls += 1
         u.cached_calls += 1
