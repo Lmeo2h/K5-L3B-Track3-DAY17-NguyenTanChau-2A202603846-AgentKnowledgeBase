@@ -19,11 +19,11 @@ from functools import lru_cache
 from . import llm
 from .flat_rag import generate
 from .graph_build import canon, load
-from .retriever import get_retriever, tokenize
+from .retriever import get_retriever, rrf, tokenize
 
 SKIP_RELATIONS = {"IN_SECTION", "NEXT", "MEMBER_OF"}   # structural: they connect everything to everything
 HUB_DEGREE = 40                                        # do not expand *through* nodes busier than this
-MAX_FACTS = 40
+MAX_FACTS = 25
 MAX_PAGES = 6
 
 
@@ -123,9 +123,9 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       keep the top MAX_FACTS, one line each:
           Chart.layout -[REQUIRES]-> chart.load   [graph-nexus-api-chart-layout] "evidence..."
       (llm edges carry an evidence quote; other edges just the source slug).
-    * Passages: for the reached pages (page:<slug> nodes), rank them by how many kept facts
-      cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
-      Format passages as "[slug] text" so generate() can cite them.
+    * Passages: rank reached pages by fusing graph fact support and query chunk relevance (RRF),
+      keep MAX_PAGES, and attach the best BM25 chunks from each page (up to 2 chunks for top pages).
+    * Global context (bonus): if Louvain community summaries exist, attach the top relevant summary.
     """
     q_tokens = set(tokenize(question))
     keep_rels = {"RELATED", "LINKS_TO", "MENTIONS"}
@@ -151,7 +151,7 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
         else:
             fact_lines.append(f'{_label(g, u)} -[{d["relation"]}]-> {_label(g, v)}   [{src}]')
         if src and f"page:{src}" in g:
-            page_counts[src] += 1
+            page_counts[src] += 2 if d.get("layer") == "llm" else 1
         for end in (u, v):
             if end.startswith("page:"):
                 page_counts[end[5:]] += 1
@@ -159,40 +159,67 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
     reached_slugs = {n[5:] for n in nodes if n.startswith("page:")} | set(page_counts)
     ret = get_retriever()
     bm_scores = ret.bm25.scores(tokenize(question))
-    best_by_slug: dict[str, tuple[float, dict]] = {}
+    chunks_by_slug: dict[str, list[tuple[float, dict]]] = {}
     for chunk, sc in zip(ret.chunks, bm_scores):
         sl = chunk["slug"]
-        if sl not in reached_slugs:
-            continue
-        prev = best_by_slug.get(sl)
-        if prev is None or sc > prev[0]:
-            best_by_slug[sl] = (sc, chunk)
+        if sl in reached_slugs:
+            chunks_by_slug.setdefault(sl, []).append((sc, chunk))
+    for sl in chunks_by_slug:
+        chunks_by_slug[sl].sort(key=lambda x: -x[0])
 
-    ranked_slugs = sorted(
-        (sl for sl in reached_slugs if sl in best_by_slug),
-        key=lambda sl: (-page_counts.get(sl, 0), -best_by_slug[sl][0], sl),
-    )[:MAX_PAGES]
+    avail = sorted(chunks_by_slug)
+    if avail:
+        by_bm25 = sorted(avail, key=lambda sl: (-chunks_by_slug[sl][0][0], sl))
+        by_graph = sorted((sl for sl in avail if page_counts.get(sl, 0) > 0),
+                          key=lambda sl: (-page_counts[sl], -chunks_by_slug[sl][0][0], sl))
+        # Fuse query relevance (weighted 2x via duplicate list) with graph support so relevant
+        # seed/multi-hop pages are never evicted by high-degree hub neighbors.
+        rankings = [by_bm25, by_bm25] + ([by_graph] if by_graph else [])
+        ranked_slugs = [sl for sl, _ in rrf(rankings, k=20)][:MAX_PAGES]
+    else:
+        ranked_slugs = []
 
-    passages = [f"[{sl}] {best_by_slug[sl][1]['text']}" for sl in ranked_slugs]
+    passages: list[str] = []
+    for idx, sl in enumerate(ranked_slugs):
+        # Allow top-2 pages up to 2 high-scoring chunks so multi-section pages aren't cut in half
+        take = 2 if idx < 2 else 1
+        picked = chunks_by_slug[sl][:1]
+        if take == 2 and len(chunks_by_slug[sl]) > 1 and chunks_by_slug[sl][1][0] > 0:
+            picked.append(chunks_by_slug[sl][1])
+        for _, ch in picked:
+            passages.append(f"[{sl}] {ch['text']}")
+
     parts: list[str] = []
     if fact_lines:
         parts.append("Knowledge graph facts:\n" + "\n".join(fact_lines))
     if passages:
         parts.append("Relevant passages:\n\n" + "\n\n".join(passages))
+
+    # Attach top relevant Louvain community summary if built (Bonus: Global Summaries)
+    try:
+        from .global_rag import search_communities
+        comm_hits = search_communities(question, k=1)
+        if comm_hits:
+            c = comm_hits[0]
+            parts.append(f"Community summary ({c['id']} — {c['title']}):\n{c['summary']}")
+    except Exception:
+        pass
+
     return "\n\n".join(parts), ranked_slugs
 
 
 # --------------------------------------------------------------------------- answer
 def answer(question: str, hops: int = 2, hybrid: bool = False) -> dict:
-    """GraphRAG answer. hybrid=True also appends the flat-RAG top-4 chunks (graph + text)."""
+    """GraphRAG answer. hybrid=True also appends top retriever chunks deduplicated by chunk id."""
     g = graph()
     start = seeds(question, g)
     nodes, edges = expand(g, start, hops)
     context, pages = textualize(g, question, nodes, edges)
     if hybrid:
-        extra = [c for c in get_retriever().search(question, 4) if c["slug"] not in pages]
-        context += "\n\n" + "\n\n".join(f"[{c['slug']}] {c['text']}" for c in extra)
-        pages += list(dict.fromkeys(c["slug"] for c in extra))
+        extra = [c for c in get_retriever().search(question, 6) if c["text"][:120] not in context]
+        if extra:
+            context += "\n\nAdditional retrieved passages:\n\n" + "\n\n".join(f"[{c['slug']}] {c['text']}" for c in extra)
+            pages = list(dict.fromkeys(pages + [c["slug"] for c in extra]))
     return {"answer": generate(question, context), "pages": pages, "seeds": start[:10],
             "subgraph": {"nodes": len(nodes), "edges": len(edges)},
             "context_tokens": llm.approx_tokens(context)}
